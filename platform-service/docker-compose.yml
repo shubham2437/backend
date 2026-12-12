@@ -1,0 +1,150 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file:
+      - deploy/env/postgres.env
+    ports:
+      - "5438:5432"
+    volumes:
+      - platform_pgdata:/var/lib/postgresql/data
+      # Creates roles, main_db, schemas and grants on first start of an EMPTY
+      # volume only (`make down` removes the volume so it re-runs).
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d main_db"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks:
+      - platform-net
+
+  # Redis: the platform's own instance (host port 6380; other projects keep 6379).
+  #   queue     the API wakes the worker the moment a job is enqueued
+  #   pub/sub   chat messages reach a user on any chat server
+  #   presence  who is online, with a time limit
+  # Postgres stays the source of truth for jobs and messages: Redis only moves
+  # signals, so losing it delays delivery but never loses data.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    env_file:
+      - deploy/env/redis.env
+    # appendonly: survive a restart with queue wake-ups and presence intact.
+    # maxmemory + volatile-lru: when memory fills, Redis evicts the least recently
+    # used keys *that have a TTL*. Every key this platform writes has one (cache
+    # entries, version counters, presence, typing, rate-limit windows), so nothing
+    # important can be evicted. Never use noeviction for a cache: once full, every
+    # write would fail and the API would start returning errors.
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy volatile-lru --requirepass "$$REDIS_PASSWORD"
+    ports:
+      - "6380:6379"
+    volumes:
+      - platform_redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks:
+      - platform-net
+
+  api:
+    build:
+      context: .
+      args:
+        SERVICE: api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - deploy/env/api.env
+    ports:
+      - "10081:10081"
+    networks:
+      - platform-net
+
+  chat:
+    build:
+      context: .
+      args:
+        SERVICE: chat
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - deploy/env/chat.env
+    ports:
+      - "10083:10083"
+    networks:
+      - platform-net
+
+  worker:
+    build:
+      context: .
+      args:
+        SERVICE: worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - deploy/env/worker.env
+    # No ports: the worker never accepts connections; it claims jobs from Postgres
+    # and is woken by Redis.
+    networks:
+      - platform-net
+
+  # Run on demand by `make migrate-main` (profile keeps it out of `up`).
+  migrate-main:
+    image: migrate/migrate:v4.18.1
+    profiles: ["tools"]
+    env_file:
+      - deploy/env/postgres.env
+    volumes:
+      - ./migrations/main_db:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - platform-net
+    entrypoint: ["/bin/sh", "-c"]
+    # main_owner, not a service role: only migrations may run DDL.
+    command:
+      - migrate -path /migrations -database "postgres://main_owner:$${MAIN_OWNER_PASSWORD}@postgres:5432/main_db?sslmode=disable" "$${MIGRATE_CMD:-up}"
+
+  migrate-chat:
+    image: migrate/migrate:v4.18.1
+    profiles: ["tools"]
+    env_file:
+      - deploy/env/postgres.env
+    volumes:
+      - ./migrations/chat_db:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - platform-net
+    entrypoint: ["/bin/sh", "-c"]
+    # chat_owner, not chat_svc.
+    command:
+      - migrate -path /migrations -database "postgres://chat_owner:$${CHAT_OWNER_PASSWORD}@postgres:5432/chat_db?sslmode=disable" "$${MIGRATE_CMD:-up}"
+
+networks:
+  platform-net:
+    name: platform-net
+
+volumes:
+  platform_pgdata:
+  platform_redisdata:

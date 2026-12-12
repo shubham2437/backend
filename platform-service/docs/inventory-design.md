@@ -1,0 +1,476 @@
+# Item launch and buyer requests design
+
+Status: proposal. Builds on what is already in `main_db` (migrations 001-010: auth, business, notifications, store, network, catalog, inventory, commerce, seed categories, business roles) and on `notification-service.md`. Adds one migration, `000012_requests` (schema `commerce`). No new schema, no new service, no new worker.
+
+## 1. What it does
+
+The platform is a **private B2B network**: a seller has one store, invites buyers, and only connected buyers see the store (`network.buyer_can_view_store`). Two things are missing:
+
+| Flow | Who | Today | This design |
+| --- | --- | --- | --- |
+| **Item launch** | seller | Add product, variants, tiers, stock, publish all work (`seller-api.md`). No images, no launch checks, buyers are not told | Product media, a launch checklist, and an optional "announce to my buyers" |
+| **Buyer post** | buyer | Buyer can only order what is already listed | Buyer posts a **request** ("I need 200 bags of X, by Friday") to the sellers they are connected to. Sellers answer with a **quote**. Accepting a quote places a normal order |
+
+Nothing here makes anything public. A request goes only to sellers the buyer is connected to, and a seller sees only requests addressed to them.
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+  app["Mobile app"]
+  api["main API"]
+  db[("main_db<br/>commerce.requests / quotes")]
+  inv["inventory service<br/>(guarded reserve)"]
+  worker["worker"]
+  nt["notifications.jobs"]
+  chat["chat service"]
+
+  app -->|"POST /requests"| api
+  api -->|"request + items + targets + notify job<br/>one transaction"| db
+  db --- nt
+  worker -->|"claim notify job"| nt
+  worker -->|"push / inbox"| app
+  app -->|"seller: POST quote"| api
+  app -->|"buyer: accept quote"| api
+  api -->|"place order, reserve stock"| inv
+  inv --> db
+  app -.->|"negotiate"| chat
+```
+
+- **Same module layout as the rest.** New package `internal/request` (handler, service, repository, own sqlc queries), like `network` and `inventory`. It may call `inventory` and the commerce order service through exported interfaces, never their repositories.
+- **Same transaction as the event** (outbox, as in the notification design). The request, its items, its targets and the `notify` jobs commit together.
+- **No matching engine.** Because the network is private, "who should see this" is already known: the buyer's active connections. No scoring, no search job.
+
+## 3. Item launch (seller)
+
+### 3.1 What exists
+
+`POST /store` -> `POST /inventory/warehouses` -> `POST /catalog/products` -> `PUT /inventory/stock/{v}/{w}/opening` -> `POST /catalog/products/{id}/publish`. Product states `draft -> active <-> paused -> archived`, no moderation (the store is private). This stays as is.
+
+### 3.2 What is added
+
+| Gap | Change |
+| --- | --- |
+| **No images** | `catalog.product_media` already exists. Add the upload flow below. |
+| **Publish only checks "has an active variant"** | Add `GET /catalog/products/{id}/readiness`, a checklist the app shows before the Launch button (table below). |
+| **Buyers never hear about new items** | `publish` accepts `announce: true`. First publish only. Sends `product.launched` to the seller's active buyers. |
+| **Seller sees a buyer wants an item they do not list** | Request screen shows "Add this item" which opens product create prefilled from the request line. |
+
+Readiness checklist (what the app shows, and what `publish` enforces):
+
+| Check | Blocks publish? | Note |
+| --- | --- | --- |
+| Product has an active variant with `base_price` | **yes** (today's rule) | |
+| Tier prices valid (never rise, never above base) | yes (today's rule) | |
+| Cover image present | **yes, once media ships** | Before that it is a warning, so existing sellers are not blocked |
+| Tracked variant has an opening count in at least one warehouse | warning | Otherwise buyers see `out_of_stock` |
+| Store is `active` | warning | A draft store is invisible to buyers |
+| Business is `verified` | warning | A store cannot go `active` without it (403 today) |
+
+`publish` stays idempotent. If a blocking check fails it returns `409 Conflict` with `details[]` listing the failed checks.
+
+### 3.3 Product images
+
+Private bucket, same rule as the table comment: served only through short-lived signed URLs after the access check.
+
+```mermaid
+sequenceDiagram
+  participant App
+  participant API as main API
+  participant S3 as private bucket
+  App->>API: POST /catalog/products/{id}/media {content_type, size}
+  API->>API: ownership check, limits (8 images, 5 MB, jpeg/png/webp)
+  API-->>App: {upload_url, file_key} (signed PUT, 5 min)
+  App->>S3: PUT image
+  App->>API: POST /catalog/products/{id}/media/confirm {file_key}
+  API->>S3: HEAD (exists, size, type)
+  API->>API: INSERT product_media (first image becomes cover)
+  API-->>App: media row
+```
+
+`file_key` is `products/<product_id>/<uuid>.<ext>`, generated by the API, never by the client. A row is inserted only at confirm, so abandoned uploads leave no database row (a bucket lifecycle rule deletes unconfirmed objects after 24 h).
+
+### 3.4 Announce to buyers
+
+| Field | Value |
+| --- | --- |
+| Type | `product.launched` |
+| Recipients | Buyers with an `active` `network.iam_binding` to this seller, capped at 500 per job |
+| Category | `updates` (push **off** by default, in-app on; see notification design section 4) |
+| `dedupe_key` | `product.launched:<product_id>` so re-publishing after a pause never re-announces |
+| Text | "Sharma Wholesale added Sugar 1kg pack" |
+
+## 4. Buyer requests
+
+### 4.1 Lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> open: buyer posts
+  open --> fulfilled: buyer accepts a quote (order placed)
+  open --> closed: buyer closes
+  open --> expired: expires_at passes (worker)
+  fulfilled --> [*]
+  closed --> [*]
+  expired --> [*]
+```
+
+A quote: `submitted -> accepted | declined | withdrawn | expired`. A request target (one per seller): `sent -> viewed -> quoted | declined`.
+
+### 4.2 The three steps
+
+1. **Post.** Buyer sends items, a note, a needed-by date, and optionally which of their sellers to ask (default: all active connections, max 20). One transaction writes the request, items, targets and one `notify` job per seller.
+2. **Quote.** Each targeted seller opens it (target becomes `viewed`), prices each line they can supply against **one of their own active variants**, sets validity and delivery days, and submits. They may also decline.
+3. **Accept.** Buyer compares quotes and accepts one. In one transaction the API locks the request, places a normal `commerce.orders` row from the quote lines through the order service, and stock is reserved by the existing guarded `UPDATE` in `inventory`. The other quotes become `declined`, the request `fulfilled`.
+
+Why quote lines must reference a real `variant_id`: `commerce.order_items` snapshots title, SKU, unit and GST from a variant, and `inventory.reservations` needs a variant to reserve. If the seller does not list the item, they launch it first (section 3.2) and then quote. That keeps one source of truth for stock and one order path.
+
+### 4.3 Rules
+
+| Rule | Enforced by |
+| --- | --- |
+| Only a `buyer`/`both` business that is `active` can post | `RequireBuyer` (same as the network buyer routes) |
+| Only a `seller`/`both` business with a store can quote | `store.RequireSeller` |
+| A seller sees a request only if targeted **and** the connection is still `active` | `commerce.seller_can_view_request` (section 6.2), one place, like `buyer_can_view_store` |
+| Anything else, or a malformed id, is `404` | same as `seller-api.md`, so ids cannot be probed |
+| One live quote per seller per request | partial unique index |
+| One accepted quote per request | partial unique index (backstop for a double click) |
+| Max 10 open requests per buyer, 20 targets per request | service check, `409 Conflict` |
+| `expires_at` default now + 7 days, max 30 | service |
+| A quote does not hold stock; stock is reserved at accept | `409 InsufficientStock` naming the short line; the whole accept rolls back |
+| Accepted price is the quote price, not the store price | order service takes a price override, internal only, never from the client body |
+| Connection suspended or removed before accept | `404`; the buyer can no longer order from that seller either |
+
+## 5. Notifications
+
+Added to the type catalog in `internal/notify/catalog.go`. Same outbox, same `notify` job, no new job type.
+
+| Type | Who receives it | Category | Urgent | Example text |
+| --- | --- | --- | --- | --- |
+| `request.received` | Each targeted seller | orders | no | "Gupta Kirana asked for 3 items, needed by 14 Oct" |
+| `quote.received` | Buyer | orders | no | "Sharma Wholesale quoted Rs 12,900 for your request #218" |
+| `quote.accepted` | Seller | orders | **yes** | "Gupta Kirana accepted your quote. Order #1042 placed" (followed by the usual `order.placed`) |
+| `quote.declined` | Seller | orders | no | "Your quote on request #218 was not selected" |
+| `product.launched` | Seller's buyers | updates | no | "Sharma Wholesale added Sugar 1kg pack" |
+
+They reuse category `orders`, so the `preferences` CHECK and the defaults table do not change. `dedupe_key`: `request.received:<request_id>:<seller_id>`, `quote.received:<quote_id>`.
+
+## 6. Tables
+
+Full DDL is in section 10 (it moves into `000012_requests.up.sql`). All in schema `commerce`, same conventions as `000008_commerce`: UUID keys, `TIMESTAMPTZ`, whole-number `INT` quantities, `NUMERIC(12,2)` money, `CHECK`s, snapshots.
+
+```mermaid
+erDiagram
+  businesses ||--o{ requests : "buyer posts"
+  requests ||--|{ request_items : "wants"
+  requests ||--o{ request_targets : "sent to"
+  request_targets ||--o| quotes : "answered by"
+  quotes ||--|{ quote_items : "prices"
+  request_items ||--o{ quote_items : "answered line"
+  product_variants ||--o{ quote_items : "supplied from"
+  quotes ||--o| orders : "accepted into"
+
+  requests {
+    uuid id PK
+    bigint request_no UK
+    uuid buyer_id FK
+    text status "open | closed | fulfilled | expired"
+    timestamptz expires_at
+    jsonb delivery_address "snapshot"
+  }
+  request_items {
+    uuid id PK
+    uuid request_id FK
+    uuid variant_id FK "optional"
+    text name
+    int quantity
+    text unit
+    numeric target_price
+  }
+  request_targets {
+    uuid request_id PK
+    uuid seller_id PK
+    text status "sent | viewed | quoted | declined"
+  }
+  quotes {
+    uuid id PK
+    uuid request_id FK
+    uuid seller_id FK
+    text status "submitted | accepted | declined | withdrawn | expired"
+    timestamptz valid_until
+    numeric total
+    uuid order_id FK
+  }
+  quote_items {
+    uuid id PK
+    uuid quote_id FK
+    uuid request_item_id FK
+    uuid variant_id FK
+    int quantity
+    numeric unit_price
+  }
+```
+
+### 6.1 Field notes
+
+| Table | Field | Meaning |
+| --- | --- | --- |
+| `requests` | `request_no` | Human number from `commerce.request_no_seq`, shown as "#218" |
+| | `delivery_address_id`, `delivery_address` | Saved address plus a JSONB snapshot, same as `orders`, so editing the address later changes nothing |
+| | `quote_count` | Denormalised, bumped in the quote transaction, for the "3 quotes" badge |
+| | `closed_at`, `close_reason` | Set on close, fulfil and expire |
+| `request_items` | `variant_id` | Set when the buyer started from a product page ("ask for a better price"). Free-text lines leave it empty |
+| | `name` | Product title snapshot, or what the buyer typed |
+| | `target_price` | Buyer's hint, ex-GST. Never binding, visible to targeted sellers |
+| `request_targets` | `viewed_at` | When the seller first opened it; drives the "new" dot |
+| `quotes` | `store_id` | The seller's store at quote time (orders need it) |
+| | `valid_until` | Accept fails after this; a worker sweep marks `expired` |
+| | `subtotal`, `gst_total`, `total` | Computed by the service from the lines, with the same `CHECK (total = subtotal + gst_total)` as orders |
+| | `order_id` | Set at accept; `CHECK` requires it when status is `accepted` |
+| `quote_items` | `request_item_id` | Which buyer line it answers; unique per quote. A quote may cover only some lines |
+| | `variant_id` | Required, `ON DELETE RESTRICT`: a variant being quoted cannot be deleted |
+| | `unit_price`, `gst_rate` | Snapshots, like `order_items` |
+
+### 6.2 The access rule, in one place
+
+Mirrors `network.buyer_can_view_store`. Every seller-facing read of a request, and the quote insert, goes through it:
+
+```sql
+CREATE FUNCTION commerce.seller_can_view_request(p_seller UUID, p_request UUID)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM   commerce.request_targets t
+        JOIN   commerce.requests r        ON r.id = t.request_id
+        JOIN   network.iam_binding c      ON c.seller_id = t.seller_id
+                                         AND c.buyer_id  = r.buyer_id
+                                         AND c.status    = 'active'
+        JOIN   business.businesses sb     ON sb.id = t.seller_id
+        JOIN   business.businesses bb     ON bb.id = r.buyer_id
+        WHERE  t.request_id = p_request AND t.seller_id = p_seller
+          AND  sb.status = 'active' AND sb.deleted_at IS NULL
+          AND  bb.status = 'active' AND bb.deleted_at IS NULL
+    );
+$$;
+```
+
+## 7. Accept, step by step
+
+```mermaid
+sequenceDiagram
+  participant B as buyer app
+  participant API as main API
+  participant DB as main_db
+  B->>API: POST /requests/{id}/quotes/{q}/accept
+  API->>DB: BEGIN; SELECT request FOR UPDATE (must be open, owned by caller)
+  API->>DB: SELECT quote FOR UPDATE (submitted, not past valid_until)
+  API->>DB: binding still active? (seller_can_view_request)
+  API->>DB: INSERT orders + order_items (price from quote)
+  API->>DB: guarded reserve per line (UPDATE ... WHERE on_hand - reserved >= qty)
+  alt any line short
+    API->>DB: ROLLBACK
+    API-->>B: 409 InsufficientStock (line)
+  else all reserved
+    API->>DB: quote accepted + order_id; other quotes declined; request fulfilled
+    API->>DB: INSERT notify jobs (quote.accepted, quote.declined, order.placed)
+    API->>DB: COMMIT
+    API-->>B: order
+  end
+```
+
+Locking the request row first means two simultaneous accepts (double tap, two staff) serialise; the second sees `fulfilled` and gets `409 Conflict`. `quotes_one_accepted_idx` is the last line of defence.
+
+## 8. API
+
+Same conventions as `seller-api.md`: `/api/v1`, bearer token, envelope, money as decimal strings, quantities whole numbers, RFC 3339 UTC, business resolved from the session.
+
+Buyer (needs a buyer business):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/requests` | `{title, note?, needed_by?, delivery_address_id, seller_ids?, expires_in_days?, items:[{variant_id? \| name, quantity, unit, target_price?, spec_note?}]}`. No `seller_ids` = all active connections. Every id in `seller_ids` must be an active connection (else 404). |
+| GET | `/requests` | `?status=open,fulfilled&limit=&offset=` newest first, each with `quote_count` |
+| GET | `/requests/{id}` | Request, items, and quotes (each with seller name, `seller_user_id` for chat, lines, totals, `valid_until`) |
+| POST | `/requests/{id}/close` | `{reason?}`. Open only. Open quotes become `declined` |
+| POST | `/requests/{id}/quotes/{quote_id}/accept` | Section 7. Returns the order |
+| POST | `/requests/{id}/quotes/{quote_id}/decline` | |
+
+Seller (needs a seller business with a store):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/requests/received` | `?status=new,quoted,declined,all` (default `new,quoted`). `new` = target `sent`/`viewed`, request still open |
+| GET | `/requests/received/{id}` | Marks the target `viewed`. Shows buyer name, items, note, needed-by, `target_price`. For each line without a `variant_id`, `suggested_variants` (title/SKU match in this seller's active catalog) |
+| POST | `/requests/received/{id}/quotes` | `{delivery_days?, valid_until, note?, items:[{request_item_id, variant_id, quantity, unit_price}]}`. Variants must belong to the caller's store and be active. Total computed server-side |
+| POST | `/requests/received/{id}/decline` | `{reason?}` |
+| POST | `/quotes/{id}/withdraw` | Only while `submitted` |
+
+Launch (extends `seller-api.md`, Catalog):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/catalog/products/{id}/readiness` | Checklist from section 3.2 |
+| POST | `/catalog/products/{id}/publish` | Optional `{announce: true}`; `409` with `details[]` if a blocking check fails |
+| POST | `/catalog/products/{id}/media` | Section 3.3 |
+| POST | `/catalog/products/{id}/media/confirm` | `{file_key}` |
+| PATCH | `/catalog/products/{id}/media/{mid}` | `{is_cover?, sort_order?}` |
+| DELETE | `/catalog/products/{id}/media/{mid}` | Soft delete |
+
+Errors: only codes already in `seller-api.md` (`InvalidInput`, `Forbidden`, `NotFound`, `Conflict`, `InsufficientStock`).
+
+## 9. Background jobs and grants
+
+| `job_type` | When | Does |
+| --- | --- | --- |
+| `notify` | Every event above | As in the notification design |
+| `expire_requests` | Every 15 min | Calls `commerce.expire_requests()`: `open -> expired` where `expires_at < now()`, `submitted -> expired` quotes past `valid_until` |
+
+Reads are correct even if the job is late: every query filters `expires_at > now()` and accept checks `valid_until`; the job only tidies status.
+
+**Grants.** `worker_svc` must not get blanket write access to `commerce` (that includes `orders`). The expiry sweep is one `SECURITY DEFINER` function owned by `main_owner`, with `SET search_path = commerce, pg_temp`, `REVOKE ALL ... FROM PUBLIC` and `GRANT EXECUTE ... TO worker_svc`. It is the one explicit grant in a migration; add a check for it to `deploy/postgres/test_isolation.sh` (the worker can run it, and still cannot `UPDATE commerce.orders`). `main_svc` gets DML on the new tables through the existing default privileges. Notification recipients are resolved by the existing `notify` handler (`SELECT` on `business`/`auth`, already planned).
+
+## 10. DDL (goes into `migrations/main_db/000012_requests.up.sql`)
+
+```sql
+CREATE SEQUENCE commerce.request_no_seq;
+
+CREATE TABLE commerce.requests (
+    id                  UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_no          BIGINT      NOT NULL DEFAULT nextval('commerce.request_no_seq'),
+    buyer_id            UUID        NOT NULL REFERENCES business.businesses(id) ON DELETE RESTRICT,
+    placed_by           UUID        REFERENCES auth.users(id) ON DELETE SET NULL,
+    title               TEXT        NOT NULL CHECK (char_length(title) BETWEEN 3 AND 150),
+    note                TEXT        CHECK (note IS NULL OR char_length(note) <= 1000),
+    needed_by           DATE,
+    delivery_address_id UUID        REFERENCES business.business_addresses(id) ON DELETE SET NULL,
+    delivery_address    JSONB       NOT NULL,      -- snapshot, as on orders
+    status              TEXT        NOT NULL DEFAULT 'open'
+                                    CHECK (status IN ('open','closed','fulfilled','expired')),
+    quote_count         INT         NOT NULL DEFAULT 0 CHECK (quote_count >= 0),
+    expires_at          TIMESTAMPTZ NOT NULL,
+    closed_at           TIMESTAMPTZ,
+    close_reason        TEXT        CHECK (close_reason IS NULL OR char_length(close_reason) <= 300),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    CHECK (expires_at > created_at),
+    CHECK ((status = 'open') = (closed_at IS NULL))
+);
+CREATE UNIQUE INDEX requests_no_idx      ON commerce.requests (request_no);
+CREATE INDEX        requests_buyer_idx   ON commerce.requests (buyer_id, status, created_at DESC);
+CREATE INDEX        requests_expiry_idx  ON commerce.requests (expires_at) WHERE status = 'open';
+
+CREATE TABLE commerce.request_items (
+    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_id  UUID        NOT NULL REFERENCES commerce.requests(id) ON DELETE CASCADE,
+    variant_id  UUID        REFERENCES catalog.product_variants(id) ON DELETE SET NULL,
+    name        TEXT        NOT NULL CHECK (char_length(name) BETWEEN 2 AND 150),
+    spec_note   TEXT        CHECK (spec_note IS NULL OR char_length(spec_note) <= 500),
+    quantity    INT         NOT NULL CHECK (quantity > 0),
+    unit        TEXT        NOT NULL CHECK (unit IN ('piece','kg','g','litre','ml','metre','box','carton','dozen','pack')),
+    target_price NUMERIC(12,2) CHECK (target_price IS NULL OR target_price >= 0),
+    sort_order  SMALLINT    NOT NULL DEFAULT 0
+);
+CREATE INDEX request_items_request_idx ON commerce.request_items (request_id, sort_order);
+
+CREATE TABLE commerce.request_targets (
+    request_id  UUID        NOT NULL REFERENCES commerce.requests(id) ON DELETE CASCADE,
+    seller_id   UUID        NOT NULL REFERENCES business.businesses(id) ON DELETE RESTRICT,
+    status      TEXT        NOT NULL DEFAULT 'sent' CHECK (status IN ('sent','viewed','quoted','declined')),
+    viewed_at   TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (request_id, seller_id),
+    CHECK (status = 'sent' OR viewed_at IS NOT NULL)
+);
+-- the seller's inbox
+CREATE INDEX request_targets_seller_idx ON commerce.request_targets (seller_id, status, created_at DESC);
+
+CREATE TABLE commerce.quotes (
+    id             UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_id     UUID        NOT NULL,
+    seller_id      UUID        NOT NULL,
+    store_id       UUID        NOT NULL REFERENCES store.stores(id) ON DELETE RESTRICT,
+    status         TEXT        NOT NULL DEFAULT 'submitted'
+                               CHECK (status IN ('submitted','accepted','declined','withdrawn','expired')),
+    note           TEXT        CHECK (note IS NULL OR char_length(note) <= 1000),
+    delivery_days  SMALLINT    CHECK (delivery_days IS NULL OR delivery_days BETWEEN 0 AND 365),
+    valid_until    TIMESTAMPTZ NOT NULL,
+    subtotal       NUMERIC(14,2) NOT NULL CHECK (subtotal  >= 0),   -- ex-GST
+    gst_total      NUMERIC(14,2) NOT NULL CHECK (gst_total >= 0),
+    total          NUMERIC(14,2) NOT NULL CHECK (total     >= 0),
+    order_id       UUID        REFERENCES commerce.orders(id) ON DELETE SET NULL,
+    decided_at     TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    -- a seller can only quote a request it was sent
+    FOREIGN KEY (request_id, seller_id) REFERENCES commerce.request_targets (request_id, seller_id) ON DELETE CASCADE,
+    CHECK (total = subtotal + gst_total),
+    CHECK (status <> 'accepted' OR order_id IS NOT NULL)
+);
+CREATE UNIQUE INDEX quotes_one_live_idx     ON commerce.quotes (request_id, seller_id) WHERE status IN ('submitted','accepted');
+CREATE UNIQUE INDEX quotes_one_accepted_idx ON commerce.quotes (request_id)            WHERE status = 'accepted';
+CREATE INDEX        quotes_request_idx      ON commerce.quotes (request_id, status);
+CREATE INDEX        quotes_expiry_idx       ON commerce.quotes (valid_until)           WHERE status = 'submitted';
+
+CREATE TABLE commerce.quote_items (
+    id               UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    quote_id         UUID        NOT NULL REFERENCES commerce.quotes(id) ON DELETE CASCADE,
+    request_item_id  UUID        NOT NULL REFERENCES commerce.request_items(id) ON DELETE CASCADE,
+    variant_id       UUID        NOT NULL REFERENCES catalog.product_variants(id) ON DELETE RESTRICT,
+    quantity         INT         NOT NULL CHECK (quantity > 0),
+    unit_price       NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+    gst_rate         NUMERIC(4,2)  NOT NULL DEFAULT 0 CHECK (gst_rate >= 0),
+    line_subtotal    NUMERIC(14,2) NOT NULL CHECK (line_subtotal >= 0),
+    UNIQUE (quote_id, request_item_id),
+    CHECK (line_subtotal = quantity * unit_price)
+);
+```
+
+Plus `commerce.seller_can_view_request` (6.2) and `commerce.expire_requests()` (section 9) in the same migration. The `.down.sql` drops them in reverse order. Then run `make schema` to refresh `docs/schema/main_db.sql`.
+
+## 11. PostgreSQL, same as the rest
+
+- **Accept needs one transaction** across requests, quotes, orders and stock. That only works in `main_db` next to `commerce` and `inventory`.
+- **Who may see what** is a database function plus partial unique indexes, not scattered `if`s, matching how `network` does it.
+- **Volume is small.** A private network: a handful of open requests per buyer, at most 20 quotes each, expiring in 7-30 days.
+- No Redis, no queue other than `notifications.jobs`.
+
+## 12. Tests to write
+
+Same style as `internal/api/*_integration_test.go` (real router, real Postgres).
+
+| Scenario | Expect |
+| --- | --- |
+| Seller B opens a request addressed to seller A | `404` |
+| Buyer posts with a `seller_ids` entry that is not a connection | `404`, nothing written |
+| Seller quotes with a variant from another seller's store | `404` |
+| Two quotes from the same seller on one request | second `409` |
+| Buyer double-taps accept (30 parallel calls) | exactly one order, one `fulfilled`, rest `409` |
+| Accept when one line is short on stock | `409 InsufficientStock`, no order, no reservation, quote still `submitted` |
+| Seller suspended after quoting, then buyer accepts | `404` |
+| Accept after `valid_until` | `409` |
+| Worker runs `expire_requests` | requests and stale quotes `expired`; worker cannot `UPDATE commerce.orders` |
+| Publish without cover image (after media ships) | `409` listing the failed check |
+| Re-publish after pause with `announce: true` | no second `product.launched` (dedupe) |
+
+## 13. Build order
+
+1. **Product media**: upload and confirm endpoints, signed read URLs on the storefront, cover rules. Unblocks the cover-image check. Independent of everything below.
+2. **Readiness and launch**: `readiness`, `publish` `409` details, `announce` + `product.launched` (needs the notification `notify` job from the notification design).
+3. **Migration `000012_requests`** and `internal/request`: post, list, detail, close, seller inbox, decline. Notification types `request.received`, `quote.received`.
+4. **Quotes**: submit, withdraw, expire job and its grant.
+5. **Accept**: depends on the **commerce order module**, which is not built yet (`seller-api.md` "Not built yet": reserve/release/consume). Accept is the first caller of order placement with a price override, so build `PlaceOrder` first or together.
+6. Request from a product page ("ask for better price"), "Add this item" from a request, chat deep link from a quote.
+
+## 14. Open decisions
+
+| Question | Recommendation |
+| --- | --- |
+| Can a buyer send a request to a seller they are **not** connected to? | No in v1: it would bypass the invite model (`buyer_can_view_store`). A later "public request board" would be a separate, explicitly opt-in feature. |
+| Partial quotes (seller covers 2 of 3 lines)? | Allow. Buyer sees "covers 2 of 3 items". Accepting fulfils the request; the buyer posts the rest again. |
+| Accept different sellers per line (split award)? | Not in v1. One winning quote per request keeps the order and reservation path single. |
+| Does the quote hold stock until `valid_until`? | No. It would let any seller lock stock for free. Reserve at accept. |
+| Bulk launch (CSV of 200 SKUs)? | Later, as an import job reading the same create-product service. |
+| Moderation of products or requests? | No (private network). Block and suspend already live in `network`. |
+| Staff accounts | Same answer as the notification design: tables key on business, `placed_by` / `created_by` hold the user. |

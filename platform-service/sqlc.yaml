@@ -1,0 +1,77 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema:
+      - "internal/platform/db/schemas.sql"
+      - "migrations/main_db"
+    queries: "internal/platform/db/queries"
+    gen:
+      go:
+        package: "db"
+        out: "internal/platform/db"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+        emit_exact_table_names: false
+        overrides:
+          # Never serialise the password hash, even if a handler returns db.User directly.
+          - column: "users.password_hash"
+            go_struct_tag: 'json:"-"'
+        # Tables live in per-module schemas, which makes sqlc prefix every model
+        # with its schema (AuthUser, NotificationsJob). Keep the short names.
+        rename:
+          auth_user: "User"
+          auth_otp_code: "OtpCode"
+          auth_user_session: "UserSession"
+          auth_oauth_account: "OauthAccount"
+          auth_iam_admin: "IamAdmin"
+          business_business: "Business"
+          business_business_address: "BusinessAddress"
+          business_business_document: "BusinessDocument"
+          notifications_job: "Job"
+          # store / network / catalog / inventory / commerce (migrations 004-008).
+          # "Store" is taken by the transactional db.Store interface (store.go).
+          store_store: "SellerStore"
+          store_section: "StoreSection"
+          network_invite: "Invite"
+          network_iam_binding: "Binding"
+          network_iam_binding_event: "BindingEvent"
+          catalog_category: "Category"
+          catalog_product: "Product"
+          catalog_product_variant: "ProductVariant"
+          catalog_product_price_tier: "PriceTier"
+          catalog_product_attribute: "ProductAttribute"
+          catalog_product_medium: "ProductMedia"
+          catalog_iam_binding_price: "BindingPrice"
+          inventory_warehouse: "Warehouse"
+          inventory_stock_level: "StockLevel"
+          inventory_stock_receipt: "StockReceipt"
+          inventory_stock_receipt_item: "StockReceiptItem"
+          inventory_stock_movement: "StockMovement"
+          inventory_reservation: "Reservation"
+          inventory_variant_availability: "VariantAvailability"
+          commerce_order: "Order"
+          commerce_order_item: "OrderItem"
+          commerce_order_event: "OrderEvent"
+  # chat_db is a separate database with its own role, so it gets its own package.
+  - engine: "postgresql"
+    schema:
+      - "internal/chat/schemas.sql"
+      - "migrations/chat_db"
+    queries: "internal/chat/queries"
+    gen:
+      go:
+        package: "chatdb"
+        out: "internal/chat/chatdb"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+        emit_exact_table_names: false
+        # Same convention as main_db: drop the schema prefix from model names.
+        rename:
+          chat_conversation: "Conversation"
+          chat_participant: "Participant"
+          chat_message: "Message"
+          chat_attachment: "Attachment"
+          chat_message_report: "MessageReport"
+          chat_business_member: "BusinessMember"
